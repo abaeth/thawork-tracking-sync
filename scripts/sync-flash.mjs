@@ -3,43 +3,82 @@ import { chromium } from "playwright";
 const PROJECT_ID = "thawork-79ed7";
 const COLLECTION = "shipment_tracking";
 
+// สามารถส่งเลขพัสดุเพิ่มผ่าน env EXTRA_TRACKING_NOS="TH...,TH..." ได้โดยไม่ต้องแก้โค้ดซ้ำ
+const ENV_EXTRA_NOS = String(process.env.EXTRA_TRACKING_NOS || "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
 const FALLBACK_TRACKING_NUMBERS = [
-  "TH01169E8YVP7A1"
+  "TH01169E8YVP7A1",
+  ...ENV_EXTRA_NOS
 ];
 
+function extractTrackingCandidatesFromText(text) {
+  const matches = String(text || "")
+    .toUpperCase()
+    .match(/\b(?:TH|JD|SCON|DHL|KEX|SPX)[A-Z0-9]{5,}\b/g);
+  return matches ? matches.map((m) => m.trim()) : [];
+}
+
 async function fetchTrackingNumbersFromFirestore() {
-  const url = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents/${COLLECTION}?pageSize=100`;
-  const res = await fetch(url);
-  if (!res.ok) return FALLBACK_TRACKING_NUMBERS;
+  const list = [...FALLBACK_TRACKING_NUMBERS];
 
-  const data = await res.json();
-  const docs = Array.isArray(data.documents) ? data.documents : [];
-  const list = [];
+  for (const colName of [COLLECTION, "shipments", "deliveries", "tracking_orders"]) {
+    try {
+      const url = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents/${colName}?pageSize=200`;
+      const res = await fetch(url);
+      if (!res.ok) continue;
 
-  for (const doc of docs) {
-    const fields = doc.fields || {};
-    const status = String(fields.status?.stringValue || "");
-    if (/เซ็นรับแล้ว|จัดส่งสำเร็จ|ลงนามรับแล้ว/i.test(status)) continue;
+      const data = await res.json();
+      const docs = Array.isArray(data.documents) ? data.documents : [];
 
-    const no = String(fields.trackingNo?.stringValue || "").trim();
-    if (no && !list.includes(no)) {
-      list.push(no);
+      for (const doc of docs) {
+        const fields = doc.fields || {};
+        const status = String(fields.status?.stringValue || "");
+        if (colName === COLLECTION && /เซ็นรับแล้ว|จัดส่งสำเร็จ|ลงนามรับแล้ว/i.test(status)) {
+          continue;
+        }
+
+        const directNo = String(
+          fields.trackingNo?.stringValue ||
+          fields.tracking_no?.stringValue ||
+          fields.trackNo?.stringValue ||
+          fields.parcelNo?.stringValue ||
+          ""
+        ).trim();
+
+        if (directNo && !list.includes(directNo)) {
+          list.push(directNo);
+        }
+
+        for (const found of extractTrackingCandidatesFromText(JSON.stringify(fields))) {
+          if (!list.includes(found)) {
+            list.push(found);
+          }
+        }
+      }
+    } catch (_) {
+      // ข้ามคอลเลกชันที่ไม่มีหรืออ่านไม่ได้
     }
   }
 
-  return list.length ? list : FALLBACK_TRACKING_NUMBERS;
+  return list;
 }
 
 async function fetchFlashStatus(page, trackingNo) {
   await page.goto("https://www.flashexpress.co.th/fle/tracking", {
-    waitUntil: "networkidle",
+    waitUntil: "domcontentloaded",
     timeout: 60000
   });
+  await page.waitForTimeout(2500);
 
   const input = page
-    .locator('input[placeholder*="พัสดุ"], input[placeholder*="เลข"], input[type="text"], input')
+    .locator('input[placeholder*="พัสดุ"], input[placeholder*="เลข"], input[placeholder*="track" i], input[type="text"], input')
     .first();
+
   await input.click();
+  await input.fill("");
   await input.fill(trackingNo);
 
   const searchBtn = page
@@ -52,7 +91,16 @@ async function fetchFlashStatus(page, trackingNo) {
     await input.press("Enter");
   }
 
-  await page.waitForTimeout(7000);
+  // รอให้ผลลัพธ์ของเลขพัสดุนี้ปรากฏบนหน้า
+  try {
+    await page.waitForFunction(
+      (no) => document.body && document.body.innerText.includes(no),
+      trackingNo,
+      { timeout: 10000 }
+    );
+  } catch (_) {}
+
+  await page.waitForTimeout(6000);
   const bodyText = await page.locator("body").innerText();
 
   if (/เซ็นรับแล้ว|จัดส่งสำเร็จ|ลงนามรับแล้ว|delivered|signed/i.test(bodyText)) {
@@ -90,12 +138,14 @@ async function upsertFirestore(trackingNo, status, detail) {
 
 async function main() {
   const trackingNumbers = await fetchTrackingNumbersFromFirestore();
+  console.log(`พบเลขพัสดุสำหรับตรวจสอบทั้งหมด ${trackingNumbers.length} รายการ`);
+
   const browser = await chromium.launch({ headless: true });
   const page = await browser.newPage();
 
   try {
     for (const no of trackingNumbers) {
-      const cleanNo = String(no || "").trim();
+      const cleanNo = String(no || "").trim().toUpperCase();
       if (!cleanNo) continue;
 
       const info = await fetchFlashStatus(page, cleanNo);
@@ -105,6 +155,8 @@ async function main() {
       } else {
         console.log(`${cleanNo} => ไม่พบสถานะ (ข้าม ไม่ทับค่า)`);
       }
+
+      await page.waitForTimeout(1500);
     }
   } finally {
     await browser.close();
