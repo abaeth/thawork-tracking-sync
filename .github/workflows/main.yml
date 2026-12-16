@@ -1,13 +1,14 @@
-name: Sync Flash Tracking to Firestore
+name: Sync All Carriers Tracking to Firestore
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
-  workflow_dispatch:
+    - cron: '*/15 * * * *' # รันอัตโนมัติทุก 30 นาที
+  workflow_dispatch:       # กดรันเองได้ทุกเมื่อ
 
 jobs:
   sync-tracking:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -15,13 +16,12 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: '20'
 
-      - name: Install Playwright and Chromium
+      - name: Install dependencies & Chromium
         run: |
-          npm init -y
           npm install playwright
           npx playwright install --with-deps chromium
 
-      - name: Run tracking sync script
-        run: node scripts/sync-flash.mjs
+      - name: Run all carriers tracking sync
+        run: node scripts/fetch-real-carrier-text.mjs
